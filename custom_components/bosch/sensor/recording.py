@@ -17,8 +17,9 @@ from .statistic_helper import StatisticHelper, StatisticsQueryError
 
 _LOGGER = logging.getLogger(__name__)
 
-# Re-fetching yesterday (see _close_yesterday) is tried in this many hourly
-# runs per day, then the day is left as it is.
+# Re-fetching yesterday (see _close_yesterday) is tried in this many counted
+# hourly runs per day, then the day is left as it is. A run in which the
+# request itself failed (DeviceException) is not counted.
 CLOSE_DAY_MAX_ATTEMPTS = 3
 # Seconds the single request for yesterday may take.
 CLOSE_DAY_FETCH_TIMEOUT = 20
@@ -33,7 +34,7 @@ class RecordingSensor(StatisticHelper):
     _domain_name = "Recording"
     # local midnight of the day on which yesterday was re-fetched (or given up)
     _day_closed = None
-    # (local midnight, number of runs that tried to re-fetch yesterday)
+    # (local midnight, number of counted runs that tried to re-fetch yesterday)
     _close_day_attempts = (None, 0)
 
     @property
@@ -318,11 +319,31 @@ class RecordingSensor(StatisticHelper):
         stop the hourly write. Every error except a failed recorder query
         ends in None, and after CLOSE_DAY_MAX_ATTEMPTS runs, or after one
         timeout, the day is left as it is.
+
+        A run in which the request for yesterday failed (DeviceException) is
+        not one of these runs: there was no answer to judge, so the next
+        hourly run asks again, until the gateway answers or the day changes.
+        That is at most one failed request per sensor and hourly run. The
+        client library raises DeviceException for a gateway that does not
+        answer and for one that refuses the request (HTTP error status,
+        XMPP error) alike; the two cannot be told apart here, so a gateway
+        that keeps refusing yesterday is asked again every hour of the day.
+
+        When this matters: with bosch-thermostat-client 0.28.2 a gateway
+        that is away altogether does not get here at all. The hourly update
+        of the library fails first, no update signal is sent and this
+        sensor does not run in those hours; once the gateway is back, the
+        first run re-fetches yesterday. The DeviceException branch is for
+        the run in which the hourly update got through and the request for
+        yesterday then failed. Several sensors share one connector lock and
+        the timeout includes the wait for it, so the same outage can end as
+        DeviceException for one sensor and as a timeout for another.
         """
         if self._close_day_attempts[0] != start_of_day:
             self._close_day_attempts = (start_of_day, 0)
         attempt = self._close_day_attempts[1] + 1
         self._close_day_attempts = (start_of_day, attempt)
+        closed_before = self._day_closed
         if attempt >= CLOSE_DAY_MAX_ATTEMPTS:
             # set before anything can fail: there is no further attempt today
             self._day_closed = start_of_day
@@ -415,6 +436,19 @@ class RecordingSensor(StatisticHelper):
                 "as it is and this hour is written the normal way: %r",
                 self.statistic_id,
                 CLOSE_DAY_FETCH_TIMEOUT,
+                err,
+            )
+            return None
+        except DeviceException as err:
+            # The request failed or was refused, so this run does not count:
+            # take back the attempt and the early closing of the day.
+            self._close_day_attempts = (start_of_day, attempt - 1)
+            self._day_closed = closed_before
+            _LOGGER.warning(
+                "Gateway did not answer or refused the request for "
+                "yesterday of %s, this hour is written the normal way "
+                "and the next hourly run asks again: %r",
+                self.statistic_id,
                 err,
             )
             return None

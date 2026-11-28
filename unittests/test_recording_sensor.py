@@ -911,12 +911,10 @@ class TestCloseYesterdayAfterMissedMidnight:
 
     @pytest.mark.asyncio
     async def test_permanent_failure_gives_up_and_keeps_writing(self):
-        """Three failed runs, every one writes; then no more requests."""
-        from bosch_thermostat_client.exceptions import DeviceException
-
+        """Three runs with an unusable answer, every one writes; then quiet."""
         sensor = self._down_over_midnight()
         sensor._bosch_object.fetch_range = AsyncMock(
-            side_effect=DeviceException("gateway says no")
+            side_effect=ValueError("hour must be in 0..23")
         )
 
         for hour in (1, 2, 3, 4, 5):
@@ -936,6 +934,104 @@ class TestCloseYesterdayAfterMissedMidnight:
         sensor._bosch_object.state = [{"d": next_day, "value": 0.4}]
         await self._run(sensor, next_day.replace(hour=1, minute=6))
         assert sensor._bosch_object.fetch_range.call_count == 4
+
+    @pytest.mark.asyncio
+    async def test_unreachable_gateway_does_not_use_up_the_attempts(
+        self, caplog
+    ):
+        """Request for yesterday fails in five runs: the sixth still gets it.
+
+        The hourly update itself got through in these runs, otherwise the
+        sensor would not run at all (see _close_yesterday).
+        """
+        from bosch_thermostat_client.exceptions import DeviceException
+
+        sensor = self._down_over_midnight()
+        y = self.YESTERDAY
+        sensor._bosch_object.fetch_range = AsyncMock(
+            side_effect=DeviceException("gateway away")
+        )
+
+        with caplog.at_level(logging.WARNING):
+            for hour in (1, 2, 3, 4, 5):
+                written = await self._run(
+                    sensor, self.DAY.replace(hour=hour, minute=6)
+                )
+                # every hour is written the normal way
+                assert written[self.DAY]["state"] == 0.5, hour
+                assert sensor._day_closed is None, hour
+                assert sensor._close_day_attempts == (self.DAY, 0), hour
+
+        assert sensor._bosch_object.fetch_range.call_count == 5
+        assert caplog.text.count("Gateway did not answer or refused the request") == 5
+        assert "Could not re-fetch yesterday" not in caplog.text
+
+        # the gateway is back: old code had given up after the third run
+        sensor._bosch_object.fetch_range = AsyncMock(
+            return_value=self._gateway_yesterday()
+        )
+        written = await self._run(sensor, self.DAY.replace(hour=6, minute=6))
+
+        assert sensor._day_closed == self.DAY
+        assert written[y + timedelta(hours=21)]["state"] == 3.0
+        assert written[y + timedelta(hours=23)]["sum"] == pytest.approx(107.5)
+
+    @pytest.mark.asyncio
+    async def test_unreachable_run_between_unusable_answers_is_not_counted(
+        self,
+    ):
+        """Only unusable answers count; the third of them ends the day."""
+        from bosch_thermostat_client.exceptions import DeviceException
+
+        sensor = self._down_over_midnight()
+        unusable = ValueError("hour must be in 0..23")
+        away = DeviceException("gateway away")
+        sensor._bosch_object.fetch_range = AsyncMock(
+            side_effect=[unusable, unusable, away, away, unusable]
+        )
+        counted = []
+        closed = []
+
+        for hour in (1, 2, 3, 4, 5, 6, 7):
+            written = await self._run(
+                sensor, self.DAY.replace(hour=hour, minute=6)
+            )
+            assert written[self.DAY]["state"] == 0.5, hour
+            counted.append(sensor._close_day_attempts[1])
+            closed.append(sensor._day_closed)
+
+        # runs 3 and 4 would have been the third attempt: taken back, and
+        # with it the closing of the day that is set before the request
+        assert counted == [1, 2, 2, 2, 3, 3, 3]
+        assert closed == [None] * 4 + [self.DAY] * 3
+        assert sensor._bosch_object.fetch_range.call_count == 5
+
+    @pytest.mark.asyncio
+    async def test_unreachable_gateway_gets_a_fresh_start_next_day(self):
+        """The day change ends the asking for the old day."""
+        from bosch_thermostat_client.exceptions import DeviceException
+
+        sensor = self._down_over_midnight()
+        sensor._bosch_object.fetch_range = AsyncMock(
+            side_effect=DeviceException("gateway away")
+        )
+        for hour in (1, 2, 3, 4):
+            await self._run(sensor, self.DAY.replace(hour=hour, minute=6))
+        assert sensor._day_closed is None
+
+        next_day = self.DAY + timedelta(days=1)
+        sensor.db_rows.append(
+            self._row(self.DAY + timedelta(hours=5), 0.3, 103.8)
+        )
+        sensor._bosch_object.state = [{"d": next_day, "value": 0.4}]
+        sensor._bosch_object.fetch_range = AsyncMock(return_value={})
+        await self._run(sensor, next_day.replace(hour=1, minute=6))
+
+        # asked for the new yesterday only, never again for the old one
+        sensor._bosch_object.fetch_range.assert_called_once_with(
+            start_time=self.DAY, stop_time=next_day
+        )
+        assert sensor._close_day_attempts[0] == next_day
 
     @pytest.mark.asyncio
     async def test_without_rows_of_today_yesterday_is_left_alone(self):
